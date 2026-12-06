@@ -131,6 +131,18 @@ if (result.error !== undefined) {
 }
 
 const report = parseAuditReport(result.stdout);
+if (
+  report.error !== undefined ||
+  report.auditReportVersion !== 2 ||
+  report.vulnerabilities === null ||
+  typeof report.vulnerabilities !== "object" ||
+  Array.isArray(report.vulnerabilities) ||
+  (result.status !== 0 && result.status !== 1)
+) {
+  console.error("npm audit did not return a valid vulnerability report.");
+  console.error(result.stderr || report.message || "Audit failed without diagnostic output.");
+  process.exit(1);
+}
 const vulnerabilities = Object.values(report.vulnerabilities ?? {});
 const unexpected = [];
 const accepted = [];
