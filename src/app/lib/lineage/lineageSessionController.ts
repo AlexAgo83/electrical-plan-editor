@@ -775,7 +775,9 @@ export class LineageSessionController {
     const current = (): boolean => this.active === context && token === getWorkspaceSessionToken();
     const cancelled: LineageResult = { ok: false, error: "", cancelled: true };
     this.connecting = true;
-    // Invoke the picker synchronously from the explicit Choose folder click, before any IDB await.
+    // An unavailable connection needs a fresh handle. Invoke the picker within the click's
+    // user activation, before any IDB await or another query on the broken stored handle.
+    chooseFolder = chooseFolder || this.snapshot.save.permission !== "granted" || context.repository === null;
     const selection = chooseFolder ? pickLineageFolder() : null;
     return this.withBusy(async () => {
       try {
@@ -783,9 +785,10 @@ export class LineageSessionController {
         if (!current()) return cancelled;
         if (handle === null) {
           if (chooseFolder) return { ok: false, error: t("ui.workspaceLineageErrorFolderNotSelected"), cancelled: true };
+          this.updateSave({ permission: "denied" });
           throw new Error(t("ui.workspaceLineageErrorMissingFolder"));
         }
-        const permission = await ensureFolderPermission(handle, false);
+        const permission = await ensureFolderPermission(handle, false, this.fileSystemTimeoutMs);
         if (!current()) return cancelled;
         if (permission !== "granted") {
           this.updateSave({ permission });
@@ -794,7 +797,7 @@ export class LineageSessionController {
         handle = await resolveLineageFolder(handle, context.record.workspaceId);
         if (!current()) return cancelled;
         const repository = new LineageRepository(new FolderLineageDirectory(handle), { deviceLabel: this.deviceLabel });
-        const opened = await repository.open({ repair: false });
+        const opened = await withFileSystemTimeout(repository.open({ repair: false }), this.fileSystemTimeoutMs);
         if (!current()) return cancelled;
         const base = context.baseRevisionId;
         const conflict = base !== null ? base !== opened.working.revisionId : !projectContentEquals(this.host.getState(), opened.working.state);
