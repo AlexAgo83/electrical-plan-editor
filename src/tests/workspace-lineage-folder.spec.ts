@@ -139,6 +139,8 @@ describe("folder-backed named workspaces", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
     Reflect.deleteProperty(window, "showDirectoryPicker");
     pickerResult = null;
   });
@@ -277,6 +279,143 @@ describe("folder-backed named workspaces", () => {
     expect((await controller.createLineage({ displayName: "Fresh", start, storage: "folder", emptyState: createEmptyWorkspaceState() })).ok).toBe(true);
     return { library, host, controller, parent, folder: parent.directories.get("fresh")!, id: controller.getSnapshot().active!.workspaceId };
   }
+
+  it("publishes readiness before a stored permission query responds and keeps the selected workspace on timeout", async () => {
+    const { controller, library, host, folder, id } = await setupFolder();
+    controller.dispose();
+    vi.useFakeTimers();
+    vi.spyOn(folder, "queryPermission").mockImplementation(() => new Promise(() => {}));
+    const reloaded = new LineageSessionController(library, host, { fileSystemTimeoutMs: 25 });
+    const ready = new Promise<void>((resolve) => reloaded.subscribe(() => {
+      if (reloaded.getSnapshot().ready) resolve();
+    }));
+    const initializing = reloaded.initialize();
+    await ready;
+    expect(reloaded.getSnapshot().ready).toBe(true);
+    expect(reloaded.getSnapshot().active).toBeNull();
+    await vi.advanceTimersByTimeAsync(25);
+    await initializing;
+    expect(reloaded.getSnapshot()).toMatchObject({
+      ready: true, busy: false, active: { workspaceId: id },
+      save: { permission: "unresponsive", durability: "none" }
+    });
+    expect(reloaded.getSnapshot().save.error).toMatch(/folder|dossier/i);
+    expect(await library.getActiveWorkspaceId()).toBe(id);
+    reloaded.dispose();
+  });
+
+  it("releases busy after switching to an unresponsive handle and allows switching away and back", async () => {
+    const { controller, library, host, folder, id } = await setupFolder();
+    await controller.createLineage({ displayName: "Other", start: "empty", storage: "browser", emptyState: createEmptyWorkspaceState() });
+    const otherId = controller.getSnapshot().active!.workspaceId;
+    controller.dispose();
+    vi.useFakeTimers();
+    vi.spyOn(folder, "queryPermission").mockImplementation(() => new Promise(() => {}));
+    const reloaded = new LineageSessionController(library, host, { fileSystemTimeoutMs: 25 });
+    await reloaded.initialize();
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const switching = reloaded.switchTo(id);
+      expect(reloaded.getSnapshot().busy).toBe(true);
+      await vi.advanceTimersByTimeAsync(25);
+      expect((await switching).ok).toBe(true);
+      expect(reloaded.getSnapshot()).toMatchObject({ busy: false, active: { workspaceId: id }, save: { permission: "unresponsive" } });
+      expect((await reloaded.switchTo(otherId)).ok).toBe(true);
+    }
+    reloaded.dispose();
+  });
+
+  it.each([false, true])("replaces an unresponsive handle with a synchronous fresh pick (chooseFolder=%s)", async (chooseFolder) => {
+    const { controller, library, host, folder, id } = await setupFolder();
+    controller.dispose();
+    const { working } = await new LineageRepository(new FolderLineageDirectory(folder)).open();
+    await library.writeSession({ workspaceId: id, stateJson: JSON.stringify(host.state), baseRevisionId: working.revisionId, savedAtIso: new Date().toISOString() });
+    const fresh = folder.deepCopy("fresh pick");
+    const query = vi.spyOn(folder, "queryPermission").mockImplementation(() => new Promise<"granted">(() => {}));
+    vi.useFakeTimers();
+    const reloaded = new LineageSessionController(library, host, { fileSystemTimeoutMs: 25 });
+    const initializing = reloaded.initialize();
+    await vi.advanceTimersByTimeAsync(25);
+    await initializing;
+    pickerResult = fresh;
+    const picker = vi.mocked(window as unknown as { showDirectoryPicker: ReturnType<typeof vi.fn> }).showDirectoryPicker;
+    picker.mockClear();
+    const relinking = reloaded.relinkFolder(chooseFolder);
+    expect(picker).toHaveBeenCalledOnce();
+    expect(await relinking).toEqual({ ok: true, value: undefined });
+    expect(query).toHaveBeenCalledOnce();
+    expect(await library.readFolderHandle(id)).toBe(fresh);
+    expect(reloaded.getSnapshot()).toMatchObject({ busy: false, active: { workspaceId: id }, save: { permission: "granted", error: null } });
+    reloaded.dispose();
+  });
+
+  it.each(["missing", "prompt", "denied"] as const)("picks a fresh handle immediately for a known %s connection", async (permission) => {
+    const { controller, library, host, folder, id } = await setupFolder();
+    controller.dispose();
+    const { working } = await new LineageRepository(new FolderLineageDirectory(folder)).open();
+    await library.writeSession({ workspaceId: id, stateJson: JSON.stringify(host.state), baseRevisionId: working.revisionId, savedAtIso: new Date().toISOString() });
+    const fresh = folder.deepCopy("fresh pick");
+    if (permission === "missing") vi.spyOn(library, "readFolderHandle").mockResolvedValueOnce(null);
+    else folder.permission = permission;
+    const reloaded = new LineageSessionController(library, host);
+    await reloaded.initialize();
+    const query = vi.spyOn(folder, "queryPermission");
+    pickerResult = fresh;
+    const picker = vi.mocked(window as unknown as { showDirectoryPicker: ReturnType<typeof vi.fn> }).showDirectoryPicker;
+    picker.mockClear();
+    const relinking = reloaded.relinkFolder();
+    expect(picker).toHaveBeenCalledOnce();
+    expect(await relinking).toEqual({ ok: true, value: undefined });
+    expect(query).not.toHaveBeenCalled();
+    expect(await library.readFolderHandle(id)).toBe(fresh);
+    reloaded.dispose();
+  });
+
+  it("bounds repository opening and ignores its late completion after a workspace switch", async () => {
+    const { controller, library, host, folder, id } = await setupFolder();
+    await controller.createLineage({ displayName: "Other", start: "empty", storage: "browser", emptyState: createEmptyWorkspaceState() });
+    const otherId = controller.getSnapshot().active!.workspaceId;
+    const opened = await new LineageRepository(new FolderLineageDirectory(folder)).open();
+    controller.dispose();
+    vi.useFakeTimers();
+    const reloaded = new LineageSessionController(library, host, { fileSystemTimeoutMs: 25 });
+    await reloaded.initialize();
+    let complete!: (value: typeof opened) => void;
+    vi.spyOn(LineageRepository.prototype, "open").mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; }));
+    const switching = reloaded.switchTo(id);
+    await vi.advanceTimersByTimeAsync(25);
+    expect((await switching).ok).toBe(true);
+    expect(reloaded.getSnapshot()).toMatchObject({ busy: false, active: { workspaceId: id }, save: { permission: "unresponsive", durability: "none" } });
+    expect((await reloaded.switchTo(otherId)).ok).toBe(true);
+    const snapshot = reloaded.getSnapshot();
+    complete(opened);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reloaded.getSnapshot()).toBe(snapshot);
+    reloaded.dispose();
+  });
+
+  it("does not let a stalled startup activation replace a workspace selected after readiness", async () => {
+    const { controller, library, host, folder, id } = await setupFolder();
+    await controller.createLineage({ displayName: "Other", start: "empty", storage: "browser", emptyState: createEmptyWorkspaceState() });
+    const otherId = controller.getSnapshot().active!.workspaceId;
+    await library.setActiveWorkspaceId(id);
+    controller.dispose();
+    vi.useFakeTimers();
+    vi.spyOn(folder, "queryPermission").mockImplementation(() => new Promise(() => {}));
+    const reloaded = new LineageSessionController(library, host, { fileSystemTimeoutMs: 25 });
+    const ready = new Promise<void>((resolve) => reloaded.subscribe(() => {
+      if (reloaded.getSnapshot().ready) resolve();
+    }));
+    const initializing = reloaded.initialize();
+    await ready;
+    expect((await reloaded.switchTo(otherId)).ok).toBe(true);
+    const state = host.state;
+    await vi.advanceTimersByTimeAsync(25);
+    await initializing;
+    expect(reloaded.getSnapshot()).toMatchObject({ ready: true, busy: false, active: { workspaceId: otherId } });
+    expect(await library.getActiveWorkspaceId()).toBe(otherId);
+    expect(host.state).toBe(state);
+    reloaded.dispose();
+  });
 
   it.each(["current", "empty"] as const)("reloads a persisted child and saves edits after %s creation", async (start) => {
     const { controller, library, host, folder, id } = await setupFolder(start);

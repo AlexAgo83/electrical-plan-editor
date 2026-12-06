@@ -1,4 +1,5 @@
 import { translateCurrent as t } from "./i18n";
+import { FILE_SYSTEM_TIMEOUT_MS, FileSystemTimeoutError, withFileSystemTimeout } from "./fileSystemTimeout";
 import type { WorkspaceFilePayloadV1 } from "./workspaceFile";
 
 type FileSystemPermissionMode = "read" | "readwrite";
@@ -47,7 +48,7 @@ export interface WorkspaceFileStorageStatus {
   directFileAccessSupported: boolean;
   saveTarget: "local-cache" | "linked-file" | "download";
   lastSavedAtIso: string | null;
-  permission: "unknown" | "granted" | "prompt" | "denied" | "unavailable";
+  permission: "unknown" | "granted" | "prompt" | "denied" | "unavailable" | "unresponsive";
   message: string | null;
   conflict: boolean;
   isSaving: boolean;
@@ -213,19 +214,22 @@ export async function writeHandleText(handle: WorkspaceFileHandle, content: stri
   await writable.close();
 }
 
-export async function resolveWritePermission(handle: WorkspaceFileHandle): Promise<WorkspaceFileStorageStatus["permission"]> {
+export async function resolveWritePermission(handle: WorkspaceFileHandle, timeoutMs = FILE_SYSTEM_TIMEOUT_MS): Promise<WorkspaceFileStorageStatus["permission"]> {
   if (typeof handle.queryPermission !== "function" || typeof handle.requestPermission !== "function") {
     return "unknown";
   }
 
   const descriptor = { mode: "readwrite" as const };
-  const queried = await handle.queryPermission(descriptor);
-  if (queried === "granted") {
-    return "granted";
+  try {
+    const queried = await withFileSystemTimeout(handle.queryPermission(descriptor), timeoutMs);
+    if (queried === "granted") {
+      return "granted";
+    }
+    return await withFileSystemTimeout(handle.requestPermission(descriptor), timeoutMs);
+  } catch (error) {
+    if (error instanceof FileSystemTimeoutError) return "unresponsive";
+    throw error;
   }
-
-  const requested = await handle.requestPermission(descriptor);
-  return requested;
 }
 
 export async function openWorkspaceFileHandleInNewTab(handle: WorkspaceFileHandle): Promise<"opened" | "blocked"> {

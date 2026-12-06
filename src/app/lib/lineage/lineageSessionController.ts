@@ -13,6 +13,7 @@
  */
 import type { AppState } from "../../../store";
 import { translateCurrent as t } from "../i18n";
+import { FILE_SYSTEM_TIMEOUT_MS, FileSystemTimeoutError, withFileSystemTimeout } from "../fileSystemTimeout";
 import { normalizeFileNamePart, toFilesystemSafeTimestamp } from "../exportFileName";
 import { parseJsonSafe } from "../../../adapters/persistence/json";
 import { buildWorkspaceFilePayload, createPortableId, serializeWorkspaceFilePayload, type WorkspaceFilePayload } from "../workspaceFile";
@@ -66,7 +67,7 @@ export interface LineageSaveStatus {
   localRecovery: "none" | "cached" | "recovered" | "failed";
   pendingPortableExport: boolean;
   downloadInitiatedIso: string | null;
-  permission: "granted" | "prompt" | "denied" | "not-applicable";
+  permission: "granted" | "prompt" | "denied" | "unresponsive" | "not-applicable";
   conflict: boolean;
   error: string | null;
 }
@@ -187,6 +188,7 @@ export class LineageSessionController {
   private readonly library: LineageLibraryStore;
   private readonly host: LineageSessionHost;
   private readonly deviceLabel: string;
+  private readonly fileSystemTimeoutMs: number;
   private readonly listeners = new Set<() => void>();
   private snapshot: LineageSessionSnapshot;
   private active: ActiveContext | null = null;
@@ -196,10 +198,11 @@ export class LineageSessionController {
   private busyCount = 0;
   private connecting = false;
 
-  constructor(library: LineageLibraryStore, host: LineageSessionHost, options: { deviceLabel?: string } = {}) {
+  constructor(library: LineageLibraryStore, host: LineageSessionHost, options: { deviceLabel?: string; fileSystemTimeoutMs?: number } = {}) {
     this.library = library;
     this.host = host;
     this.deviceLabel = options.deviceLabel ?? "device";
+    this.fileSystemTimeoutMs = options.fileSystemTimeoutMs ?? FILE_SYSTEM_TIMEOUT_MS;
     this.snapshot = {
       ready: false,
       libraryDurable: library.durable,
@@ -310,7 +313,7 @@ export class LineageSessionController {
     if (handle === null) {
       return { directory: null, permission: "denied" };
     }
-    const permission = await ensureFolderPermission(handle, requestPermission);
+    const permission = await ensureFolderPermission(handle, requestPermission, this.fileSystemTimeoutMs);
     return { directory: permission === "granted" ? new FolderLineageDirectory(handle) : null, permission };
   }
 
@@ -322,6 +325,8 @@ export class LineageSessionController {
       this.update({ preservedLegacySnapshot: this.isPreservedSnapshotWorthShowing(await this.library.readPreservedLegacySnapshot()) });
       const activeId = await this.library.getActiveWorkspaceId();
       const record = this.snapshot.records.find((entry) => entry.workspaceId === activeId) ?? null;
+      // Registry readiness must not depend on a persisted folder handle responding.
+      this.update({ ready: true });
       if (record !== null) {
         // The current browser state (legacy persistence) mirrors the active lineage session.
         await this.activate(record, { loadState: false, requestPermission: false });
@@ -346,6 +351,7 @@ export class LineageSessionController {
    * loaded into the editor; otherwise the editor's current state is kept as the session state.
    */
   private async activate(record: LineageRegistryRecord, options: { loadState: boolean; requestPermission: boolean; repository?: LineageRepository }): Promise<void> {
+    const token = getWorkspaceSessionToken();
     let directory: LineageDirectory | null = null;
     let permission: LineageSaveStatus["permission"] = record.storage === "folder" ? "granted" : "not-applicable";
     let resolutionError: string | null = null;
@@ -363,12 +369,19 @@ export class LineageSessionController {
     if (directory !== null) {
       repository = new LineageRepository(directory, { deviceLabel: this.deviceLabel });
       try {
-        issues = (await repository.open()).issues;
+        issues = (await withFileSystemTimeout(repository.open(), this.fileSystemTimeoutMs)).issues;
       } catch (error) {
         repository = null;
-        openError = errorMessage(error);
+        if (error instanceof FileSystemTimeoutError) {
+          permission = "unresponsive";
+          openError = t("ui.workspaceLineageErrorMissingFolder");
+        } else {
+          openError = errorMessage(error);
+        }
       }
     }
+    // Readiness allows navigation while startup is still probing its stored folder.
+    if (token !== getWorkspaceSessionToken()) return;
     advanceWorkspaceSessionToken();
     this.active = { record, repository, issues, baseRevisionId: repository?.getWorking().revisionId ?? null };
     const session = await this.library.readSession(record.workspaceId).catch(() => null);
@@ -762,7 +775,9 @@ export class LineageSessionController {
     const current = (): boolean => this.active === context && token === getWorkspaceSessionToken();
     const cancelled: LineageResult = { ok: false, error: "", cancelled: true };
     this.connecting = true;
-    // Invoke the picker synchronously from the explicit Choose folder click, before any IDB await.
+    // An unavailable connection needs a fresh handle. Invoke the picker within the click's
+    // user activation, before any IDB await or another query on the broken stored handle.
+    chooseFolder = chooseFolder || this.snapshot.save.permission !== "granted" || context.repository === null;
     const selection = chooseFolder ? pickLineageFolder() : null;
     return this.withBusy(async () => {
       try {
@@ -770,9 +785,10 @@ export class LineageSessionController {
         if (!current()) return cancelled;
         if (handle === null) {
           if (chooseFolder) return { ok: false, error: t("ui.workspaceLineageErrorFolderNotSelected"), cancelled: true };
+          this.updateSave({ permission: "denied" });
           throw new Error(t("ui.workspaceLineageErrorMissingFolder"));
         }
-        const permission = await ensureFolderPermission(handle, false);
+        const permission = await ensureFolderPermission(handle, false, this.fileSystemTimeoutMs);
         if (!current()) return cancelled;
         if (permission !== "granted") {
           this.updateSave({ permission });
@@ -781,7 +797,7 @@ export class LineageSessionController {
         handle = await resolveLineageFolder(handle, context.record.workspaceId);
         if (!current()) return cancelled;
         const repository = new LineageRepository(new FolderLineageDirectory(handle), { deviceLabel: this.deviceLabel });
-        const opened = await repository.open({ repair: false });
+        const opened = await withFileSystemTimeout(repository.open({ repair: false }), this.fileSystemTimeoutMs);
         if (!current()) return cancelled;
         const base = context.baseRevisionId;
         const conflict = base !== null ? base !== opened.working.revisionId : !projectContentEquals(this.host.getState(), opened.working.state);
