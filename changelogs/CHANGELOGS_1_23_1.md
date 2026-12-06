@@ -1,4 +1,6 @@
-# Changelog (Unreleased)
+# Changelog (`1.23.0 -> 1.23.1`)
+
+Release date: 2026-12-06
 
 ## Major Highlights
 
