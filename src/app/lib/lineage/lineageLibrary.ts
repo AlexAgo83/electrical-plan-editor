@@ -1,4 +1,5 @@
 import { translateCurrent as t } from "../i18n";
+import { FILE_SYSTEM_TIMEOUT_MS, FileSystemTimeoutError, withFileSystemTimeout } from "../fileSystemTimeout";
 /**
  * Local workspace library: per-lineage registry, browser-backed lineage storage, folder handles
  * and lineage-scoped local recovery sessions (IndexedDB). Falls back to an in-memory store when
@@ -418,13 +419,18 @@ export async function pickLineageFolder(): Promise<FolderDirectoryHandle | null>
   }
 }
 
-export async function ensureFolderPermission(handle: FolderDirectoryHandle, request: boolean): Promise<"granted" | "denied" | "prompt"> {
+export async function ensureFolderPermission(handle: FolderDirectoryHandle, request: boolean, timeoutMs = FILE_SYSTEM_TIMEOUT_MS): Promise<"granted" | "denied" | "prompt" | "unresponsive"> {
   if (typeof handle.queryPermission !== "function") {
     return "granted";
   }
-  const current = await handle.queryPermission({ mode: "readwrite" });
-  if (current === "granted" || !request || typeof handle.requestPermission !== "function") {
-    return current;
+  try {
+    const current = await withFileSystemTimeout(handle.queryPermission({ mode: "readwrite" }), timeoutMs);
+    if (current === "granted" || !request || typeof handle.requestPermission !== "function") {
+      return current;
+    }
+    return await withFileSystemTimeout(handle.requestPermission({ mode: "readwrite" }), timeoutMs);
+  } catch (error) {
+    if (error instanceof FileSystemTimeoutError) return "unresponsive";
+    throw error;
   }
-  return handle.requestPermission({ mode: "readwrite" });
 }
