@@ -50,7 +50,7 @@
     "minimatch": "11.0.10",
     "glob": "14.0.6",
     "exceljs": {
-      "unzipper": "0.12.3"
+      "unzipper": "0.12.5"
     }
   },
   "devDependencies": {
