@@ -13,6 +13,14 @@ import {
   readBlobAsText,
 } from "./helpers/network-summary-export-test-utils";
 
+async function readCartoucheText(blob: Blob): Promise<string> {
+  const exportedSvg = await readBlobAsText(blob);
+  const exportedDocument = new DOMParser().parseFromString(exportedSvg, "text/html");
+  const cartouche = exportedDocument.querySelector("svg .network-export-cartouche");
+  // Long rows wrap into tspans, so compare their text with whitespace removed.
+  return (cartouche?.textContent ?? "").replace(/\s/g, "");
+}
+
 describe("App integration UI - network summary SVG cartouche export", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -117,7 +125,7 @@ describe("App integration UI - network summary SVG cartouche export", () => {
     const stateWithParties = appReducer(
       baseState,
       appActions.updateNetwork(activeNetworkId, "Main network (Sample)", "NET-MAIN-SAMPLE", "2026-03-03T11:00:00.000Z", undefined, {
-        planManufacturerName: "Manufacturer A",
+        planManufacturerName: "Manufacturer A & Co <Ltd>",
         planManufacturerReference: "MFG-001",
         planSupplierReference: "SUP-009"
       })
@@ -142,10 +150,9 @@ describe("App integration UI - network summary SVG cartouche export", () => {
       openExportMenu(networkSummaryPanel);
       await openSvgPreviewAndDownload(networkSummaryPanel);
       await waitFor(() => expect(createObjectUrl).toHaveBeenCalledTimes(1));
-      // Long rows wrap into tspans, so compare the cartouche text without markup or whitespace.
-      const firstSvg = (await readBlobAsText(capturedSvgBlobs[0] as Blob)).replace(/<[^>]+>/g, "").replace(/\s/g, "");
-      expect(firstSvg).toContain("Manufacturer(ManufacturerA):MFG-001");
-      expect(firstSvg).toContain("Supplier:SUP-009");
+      const firstCartouche = await readCartoucheText(capturedSvgBlobs[0] as Blob);
+      expect(firstCartouche).toContain("Manufacturer(ManufacturerA&Co<Ltd>):MFG-001");
+      expect(firstCartouche).toContain("Supplier:SUP-009");
       expect(store.getState().networks).toBe(networksBefore);
 
       const openPreview = screen.queryByRole("dialog", { name: "SVG preview" });
@@ -165,10 +172,10 @@ describe("App integration UI - network summary SVG cartouche export", () => {
       openExportMenu(networkSummaryPanel);
       await openSvgPreviewAndDownload(networkSummaryPanel);
       await waitFor(() => expect(createObjectUrl).toHaveBeenCalledTimes(2));
-      const secondSvg = (await readBlobAsText(capturedSvgBlobs[1] as Blob)).replace(/<[^>]+>/g, "").replace(/\s/g, "");
-      expect(secondSvg).toContain("Manufacturer(ManufacturerC):MFG-001");
-      expect(secondSvg).not.toContain("ManufacturerA");
-      expect(secondSvg).not.toContain("SUP-009");
+      const secondCartouche = await readCartoucheText(capturedSvgBlobs[1] as Blob);
+      expect(secondCartouche).toContain("Manufacturer(ManufacturerC):MFG-001");
+      expect(secondCartouche).not.toContain("ManufacturerA");
+      expect(secondCartouche).not.toContain("SUP-009");
     } finally {
       clickSpy.mockRestore();
       if (originalCreateObjectUrl !== undefined) {
