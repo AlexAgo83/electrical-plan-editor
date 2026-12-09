@@ -66,7 +66,7 @@ jobs:
             echo "RELEASE_NAME=$(jq -r '.name // .tag_name' release.json)"
             echo "RELEASE_TAG=$(jq -r '.tag_name' release.json)"
             echo "RELEASE_URL=$(jq -r '.html_url' release.json)"
-            echo "AUTHOR=$(jq -r '.author.login // \"unknown\"' release.json)"
+            echo "AUTHOR=$(jq -r '.author.login // "unknown"' release.json)"
           } >> "$GITHUB_ENV"
 
       - name: Send Teams notification
@@ -124,8 +124,14 @@ jobs:
               ]
             }' > teams-payload.json
 
-          curl --fail-with-body \
+          response=$(curl --silent --show-error --fail-with-body \
             --request POST \
             --header "Content-Type: application/json" \
             --data @teams-payload.json \
-            "$TEAMS_WEBHOOK_URL"
+            "$TEAMS_WEBHOOK_URL") || {
+              curl_status=$?
+              echo "Teams notification failed. Power Automate response body:" >&2
+              printf '%s\n' "$response" | sed 's/^/  /' >&2
+              exit "$curl_status"
+            }
+          printf '%s' "$response"
